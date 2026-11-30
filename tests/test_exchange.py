@@ -208,6 +208,126 @@ async def test_connect_failure(hass):
     assert result["command_sent"] is False
 
 
+def _stages(result, attempt=1):
+    return [entry["stage"] for entry in result["stages"] if entry["attempt"] == attempt]
+
+
+async def test_every_stage_is_timed(hass):
+    result = await _run(hass, Motor(raw=1000), lambda h: exchange.async_goto(h, ADDRESS, 80))
+
+    assert _stages(result) == ["find", "connect", "subscribe", "status", "goto", "disconnect"]
+    assert all(isinstance(entry["ms"], int) and entry["ms"] >= 0 for entry in result["stages"])
+    assert all(entry["error"] is None for entry in result["stages"])
+    assert all("at" in entry for entry in result["stages"])
+    assert result["failed_stage"] is None
+    status = next(entry for entry in result["stages"] if entry["stage"] == "status")
+    assert status["answered"] is True
+    assert "write_ms" in status
+
+
+async def test_stop_stage_comes_before_status(hass):
+    result = await _run(hass, Motor(raw=500), lambda h: exchange.async_stop(h, ADDRESS))
+    assert _stages(result) == ["find", "connect", "subscribe", "stop", "status", "disconnect"]
+
+
+async def test_unanswered_status_is_marked(hass):
+    result = await _run(hass, Motor(silent=True), lambda h: exchange.async_read(h, ADDRESS))
+
+    status = next(entry for entry in result["stages"] if entry["stage"] == "status")
+    assert status["answered"] is False
+    assert status["error"] is None
+    # No answer is an outcome, not a failed stage.
+    assert result["failed_stage"] is None
+
+
+async def test_failed_stage_is_the_write_that_broke(hass):
+    motors = [Motor(drop_after=1) for _ in range(exchange.EXCHANGE_ATTEMPTS)]
+    result = await _run(hass, list(motors), lambda h: exchange.async_goto(h, ADDRESS, 50))
+
+    assert result["failed_stage"] == "goto"
+    for attempt in range(1, exchange.EXCHANGE_ATTEMPTS + 1):
+        assert _stages(result, attempt) == [
+            "find",
+            "connect",
+            "subscribe",
+            "status",
+            "goto",
+            "disconnect",
+        ]
+    broken = [entry for entry in result["stages"] if entry["stage"] == "goto"]
+    assert all(entry["error"] == "BleakError" for entry in broken)
+    assert all(entry.startswith("goto: ") for entry in result["retried"])
+
+
+async def test_failed_subscribe_is_named_and_cleared_by_a_good_retry(hass):
+    broken, good = Motor(no_characteristic=True), Motor(raw=0)
+    result = await _run(hass, [broken, good], lambda h: exchange.async_goto(h, ADDRESS, 100))
+
+    assert _stages(result, 1) == ["find", "connect", "subscribe", "disconnect"]
+    first = next(e for e in result["stages"] if e["attempt"] == 1 and e["stage"] == "subscribe")
+    assert first["error"] == "BleakCharacteristicNotFoundError"
+    assert result["retried"][0].startswith("subscribe: ")
+    assert _stages(result, 2) == ["find", "connect", "subscribe", "status", "goto", "disconnect"]
+    # The exchange ended well, so no stage is reported as failed.
+    assert result["failed_stage"] is None
+
+
+async def test_failed_disconnect_does_not_hide_the_stage_that_broke(hass):
+    class Stuck(Motor):
+        async def disconnect(self):
+            raise BleakError("stuck")
+
+    motors = [Stuck(drop_after=0) for _ in range(exchange.EXCHANGE_ATTEMPTS)]
+    result = await _run(hass, list(motors), lambda h: exchange.async_read(h, ADDRESS))
+
+    assert result["failed_stage"] == "status"
+    closing = [entry for entry in result["stages"] if entry["stage"] == "disconnect"]
+    assert closing and all(entry["error"] == "BleakError" for entry in closing)
+
+
+async def test_device_not_seen_fails_at_find(hass):
+    with patch.object(exchange.bluetooth, "async_ble_device_from_address", return_value=None):
+        result = await exchange.async_read(hass, ADDRESS)
+
+    assert result["failed_stage"] == "find"
+    assert _stages(result) == ["find"]
+    assert result["stages"][0]["error"] == "not_seen"
+    assert result["advert_age_s"] is None and result["rssi"] is None
+
+
+async def test_connect_failure_fails_at_connect(hass):
+    with (
+        patch.object(exchange.bluetooth, "async_ble_device_from_address", return_value=object()),
+        patch.object(exchange, "establish_connection", side_effect=BleakError("nope")),
+    ):
+        result = await exchange.async_read(hass, ADDRESS)
+
+    assert result["failed_stage"] == "connect"
+    assert _stages(result) == ["find", "connect"]
+    assert result["stages"][1]["error"] == "BleakError"
+
+
+async def test_advertisement_age_and_strength_are_recorded(hass):
+    heard = SimpleNamespace(rssi=-61, time=exchange.time.monotonic() - 4.0)
+    with patch.object(exchange.bluetooth, "async_last_service_info", return_value=heard):
+        result = await _run(hass, Motor(), lambda h: exchange.async_read(h, ADDRESS))
+
+    assert result["rssi"] == -61
+    assert 3.9 <= result["advert_age_s"] <= 5.0
+
+
+def test_stage_summary_lists_durations_and_errors():
+    result = {
+        "stages": [
+            {"stage": "connect", "ms": 1200, "error": None},
+            {"stage": "subscribe", "ms": 30011, "error": "BleakGATTProtocolError"},
+        ]
+    }
+    assert exchange.stage_summary(result) == (
+        "connect 1200ms, subscribe 30011ms BleakGATTProtocolError"
+    )
+
+
 def test_goto_rejects_out_of_range():
     with pytest.raises(ValueError):
         build_goto(HEADER_58, 101)

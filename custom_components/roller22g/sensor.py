@@ -98,6 +98,8 @@ class LastExchangeSensor(Roller22GEntity, SensorEntity):
     _attr_device_class = SensorDeviceClass.ENUM
     _attr_options = OUTCOMES
     _attr_entity_category = EntityCategory.DIAGNOSTIC
+    # The frame log stays out of history. The stage timings are kept there:
+    # they are small, and they are what explains a failure days later.
     _unrecorded_attributes = frozenset({"steps"})
 
     def __init__(self, entry: Roller22GConfigEntry) -> None:

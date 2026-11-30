@@ -153,8 +153,10 @@ class Roller22GData:
                     "address": self.address,
                     "outcome": VERDICT_ERROR,
                     "error": f"{type(err).__name__}: {err}",
+                    "failed_stage": None,
                     "position": None,
                     "command_sent": False,
+                    "stages": [],
                     "steps": [],
                 }
                 raise

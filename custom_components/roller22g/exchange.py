@@ -6,6 +6,10 @@ to the target and stops there by itself, so nothing here watches a move.
 
 A link that fails before the command has gone out is closed and opened again,
 a few times at most. Once the command is out nothing is repeated.
+
+Each stage of an exchange (finding the motor, connecting, subscribing, every
+frame, disconnecting) is timed, and the stage that failed is named, so that a
+stalled exchange can be traced afterwards from the recorded result alone.
 """
 
 from __future__ import annotations
@@ -13,6 +17,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from bleak.exc import BleakCharacteristicNotFoundError, BleakError
@@ -54,6 +60,49 @@ AFTER_WRITE_SECONDS = 0.1
 AFTER_STOP_SECONDS = 1.0
 
 
+def _clock() -> str:
+    """Wall-clock time of day with milliseconds."""
+    return dt_util.now().strftime("%H:%M:%S.%f")[:-3]
+
+
+@contextmanager
+def _stage(result: dict[str, Any], name: str, fatal: bool = True) -> Iterator[dict[str, Any]]:
+    """Time one stage of the current attempt and note whether it failed.
+
+    A stage that is not fatal (disconnecting) records its own error without
+    replacing the stage that broke the exchange.
+    """
+    entry: dict[str, Any] = {
+        "attempt": result["attempts"],
+        "stage": name,
+        "at": _clock(),
+        "ms": None,
+        "error": None,
+    }
+    result["stages"].append(entry)
+    started = time.monotonic()
+    try:
+        yield entry
+    except BaseException as err:
+        entry["error"] = type(err).__name__
+        if fatal:
+            result["failed_stage"] = name
+        raise
+    finally:
+        entry["ms"] = round((time.monotonic() - started) * 1000)
+
+
+def stage_summary(result: dict[str, Any]) -> str:
+    """One line with every stage and its duration, for the log."""
+    parts = []
+    for entry in result["stages"]:
+        text = f"{entry['stage']} {entry['ms']}ms"
+        if entry["error"]:
+            text += f" {entry['error']}"
+        parts.append(text)
+    return ", ".join(parts) or "none"
+
+
 class _Link:
     """One connection with a frame log."""
 
@@ -76,9 +125,8 @@ class _Link:
             self._status.set()
         _LOGGER.debug("%s: rx %s", self.address, frame.hex(" "))
 
-    async def start(self) -> None:
+    async def subscribe(self) -> None:
         await self.client.start_notify(RESPONSE_UUID, self._on_notify)
-        await asyncio.sleep(SETTLE_SECONDS)
 
     async def send(
         self, name: str, frame: bytes, wait: float, until_status: bool = False
@@ -91,9 +139,10 @@ class _Link:
             raise BleakError("link dropped")
         self._status.clear()
         sent_at = time.monotonic()
-        clock = dt_util.now().strftime("%H:%M:%S.%f")[:-3]
+        clock = _clock()
         _LOGGER.debug("%s: tx %s (%s)", self.address, frame.hex(" "), name)
         await self.client.write_gatt_char(COMMAND_UUID, frame, response=True)
+        write_ms = round((time.monotonic() - sent_at) * 1000)
         if until_status:
             try:
                 async with asyncio.timeout(wait):
@@ -111,7 +160,13 @@ class _Link:
             for stamp, data in self._rx
         ]
         self._rx.clear()
-        record = {"step": name, "at": clock, "tx": frame.hex(" "), "rx": rx}
+        record = {
+            "step": name,
+            "at": clock,
+            "tx": frame.hex(" "),
+            "write_ms": write_ms,
+            "rx": rx,
+        }
         self.records.append(record)
         return record
 
@@ -148,20 +203,32 @@ async def _async_attempt(
     """
     result["outcome"] = VERDICT_ERROR
     result["error"] = None
+    result["failed_stage"] = None
 
-    ble_device = bluetooth.async_ble_device_from_address(hass, address, connectable=True)
-    if ble_device is None:
-        result["outcome"] = VERDICT_NOT_FOUND
-        result["error"] = "no connectable advertisement seen for this address"
-        return False
+    # How recently the motor was heard, and how well: both say something about
+    # an exchange that then stalls.
+    info = bluetooth.async_last_service_info(hass, address, connectable=True)
+    result["rssi"] = getattr(info, "rssi", None)
+    heard = getattr(info, "time", None)
+    result["advert_age_s"] = None if heard is None else round(time.monotonic() - heard, 1)
+
+    with _stage(result, "find") as found:
+        ble_device = bluetooth.async_ble_device_from_address(hass, address, connectable=True)
+        if ble_device is None:
+            found["error"] = "not_seen"
+            result["failed_stage"] = "find"
+            result["outcome"] = VERDICT_NOT_FOUND
+            result["error"] = "no connectable advertisement seen for this address"
+            return False
 
     try:
-        client = await establish_connection(
-            BleakClientWithServiceCache,
-            ble_device,
-            f"ROLLER22G {address}",
-            max_attempts=CONNECT_ATTEMPTS,
-        )
+        with _stage(result, "connect"):
+            client = await establish_connection(
+                BleakClientWithServiceCache,
+                ble_device,
+                f"ROLLER22G {address}",
+                max_attempts=CONNECT_ATTEMPTS,
+            )
     except (BleakError, TimeoutError) as err:
         # Connecting has its own attempts; it is not repeated here.
         result["outcome"] = VERDICT_CONNECT_FAILED
@@ -171,13 +238,26 @@ async def _async_attempt(
     link = _Link(client, address, result["steps"])
     status = build_read_status(HEADER)
     failed = False
+
+    async def _send(
+        name: str, frame: bytes, wait: float, until_status: bool = False
+    ) -> dict[str, Any]:
+        with _stage(result, name) as entry:
+            record = await link.send(name, frame, wait, until_status)
+            entry["write_ms"] = record["write_ms"]
+            if until_status:
+                entry["answered"] = status_of(record) is not None
+            return record
+
     try:
-        await link.start()
+        with _stage(result, "subscribe"):
+            await link.subscribe()
+        await asyncio.sleep(SETTLE_SECONDS)
         if action == "stop":
             # Stop first: every moment spent reading is travel.
-            await link.send("stop", build_stop(HEADER), AFTER_STOP_SECONDS)
+            await _send("stop", build_stop(HEADER), AFTER_STOP_SECONDS)
             result["command_sent"] = True
-        record = await link.send("status", status, STATUS_TIMEOUT_SECONDS, until_status=True)
+        record = await _send("status", status, STATUS_TIMEOUT_SECONDS, until_status=True)
         result["position"] = position_of(record)
         parsed = status_of(record)
         if parsed is not None:
@@ -185,7 +265,7 @@ async def _async_attempt(
             result["status_extra"] = parsed.get("extra")
         if action == "goto":
             assert target is not None
-            await link.send("goto", build_goto(HEADER, target), AFTER_WRITE_SECONDS)
+            await _send("goto", build_goto(HEADER, target), AFTER_WRITE_SECONDS)
             result["command_sent"] = True
         if action == "read" and result["position"] is None:
             result["outcome"] = OUTCOME_NO_STATUS
@@ -203,12 +283,13 @@ async def _async_attempt(
     finally:
         # Disconnecting ends the notification subscription with it, so there is
         # no separate unsubscribe: that would only keep the link up longer.
-        result["closing"] = dt_util.now().strftime("%H:%M:%S.%f")[:-3]
+        result["closing"] = _clock()
         try:
-            await client.disconnect()
+            with _stage(result, "disconnect", fatal=False):
+                await client.disconnect()
         except (BleakError, TimeoutError) as err:
             _LOGGER.debug("%s: closing the link failed: %s", address, err)
-        result["finished"] = dt_util.now().strftime("%H:%M:%S.%f")[:-3]
+        result["finished"] = _clock()
     return failed and not result["command_sent"]
 
 
@@ -219,15 +300,19 @@ async def _async_run(
         "address": address,
         "action": action,
         "target": target,
-        "requested": dt_util.now().strftime("%H:%M:%S.%f")[:-3],
+        "requested": _clock(),
         "outcome": VERDICT_ERROR,
         "error": None,
+        "failed_stage": None,
         "position": None,
         "battery": None,
         "status_extra": None,
         "command_sent": False,
+        "rssi": None,
+        "advert_age_s": None,
         "attempts": 0,
         "retried": [],
+        "stages": [],
         "steps": [],
     }
 
@@ -236,11 +321,12 @@ async def _async_run(
         again = await _async_attempt(hass, address, action, target, result)
         if not again or attempt == EXCHANGE_ATTEMPTS:
             break
-        result["retried"].append(result["error"])
+        result["retried"].append(f"{result['failed_stage']}: {result['error']}")
         _LOGGER.warning(
-            "%s: %s failed before the command was sent (%s); connecting again (%d of %d)",
+            "%s: %s failed at %s before the command was sent (%s); connecting again (%d of %d)",
             address,
             action,
+            result["failed_stage"],
             result["error"],
             attempt + 1,
             EXCHANGE_ATTEMPTS,
@@ -248,13 +334,15 @@ async def _async_run(
         await asyncio.sleep(RETRY_PAUSE_SECONDS)
 
     _LOGGER.info(
-        "%s: %s%s -> %s after %d attempt(s), position %s",
+        "%s: %s%s -> %s after %d attempt(s), position %s%s [%s]",
         address,
         action,
         "" if target is None else f" {target}",
         result["outcome"],
         result["attempts"],
         result["position"],
+        "" if result["failed_stage"] is None else f", failed at {result['failed_stage']}",
+        stage_summary(result),
     )
     return result
 
