@@ -15,9 +15,11 @@ from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.util.hass_dict import HassKey
 
 from .const import (
     CONF_ADDRESS,
+    DOMAIN,
     OUTCOME_DONE,
     OUTCOME_RUNNING,
     SPEED_DOWN,
@@ -52,6 +54,20 @@ TICK = timedelta(seconds=1)
 GUARD_SECONDS = 2.0
 INITIAL_READ_ATTEMPTS = 4
 INITIAL_READ_RETRY = 15.0
+
+# One exchange at a time across all motors. Exchanges that overlapped on the
+# same adapter were where the long stalls were seen (2026-11-26 to 11-29), so
+# a motor is only contacted once the previous motor's link is closed.
+_TURN: HassKey[asyncio.Lock] = HassKey(f"{DOMAIN}_turn")
+
+
+@callback
+def _turn(hass: HomeAssistant) -> asyncio.Lock:
+    """Return the lock shared by every motor."""
+    lock = hass.data.get(_TURN)
+    if lock is None:
+        lock = hass.data[_TURN] = asyncio.Lock()
+    return lock
 
 
 def _now() -> float:
@@ -141,13 +157,25 @@ class Roller22GData:
 
     # Operations ----------------------------------------------------------
 
-    async def _async_exchange(self, coro: Any) -> dict[str, Any]:
-        """Run one exchange under the lock and publish its record."""
+    async def _async_exchange(self, coro: Any, wait_turn: bool = True) -> dict[str, Any]:
+        """Run one exchange under the lock and publish its record.
+
+        The exchange waits until no other motor is being contacted. A stop
+        does not wait: it must not be held up by another motor's exchange.
+        """
         async with self._lock:
             self.outcome = OUTCOME_RUNNING
             self._notify()
+            turn = _turn(self.hass)
+            queued = _now()
+            held = False
             try:
+                if wait_turn:
+                    await turn.acquire()
+                    held = True
+                waited_ms = round((_now() - queued) * 1000)
                 self.exchange = await coro
+                self.exchange["waited_ms"] = waited_ms
             except Exception as err:
                 self.exchange = {
                     "address": self.address,
@@ -161,6 +189,10 @@ class Roller22GData:
                 }
                 raise
             finally:
+                if held:
+                    turn.release()
+                # Cancelled while waiting for its turn: the exchange never began.
+                coro.close()
                 self.outcome = self.exchange["outcome"] if self.exchange else VERDICT_ERROR
                 if self.exchange and self.exchange.get("battery") is not None:
                     self.battery = self.exchange["battery"]
@@ -289,7 +321,9 @@ class Roller22GData:
         generation = self._accept("stop")
         if generation is None:
             return
-        record = await self._async_exchange(async_stop(self.hass, self.address))
+        record = await self._async_exchange(
+            async_stop(self.hass, self.address), wait_turn=False
+        )
         if record["position"] is not None:
             self.position = record["position"]
         if generation != self._generation:
@@ -321,7 +355,7 @@ class Roller22GData:
 
     async def async_probe(self) -> None:
         """Run the read-only probe."""
-        async with self._lock:
+        async with self._lock, _turn(self.hass):
             self.verdict = VERDICT_RUNNING
             self._notify()
             try:

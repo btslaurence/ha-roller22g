@@ -422,3 +422,162 @@ async def test_failed_stop_keeps_following_the_move(hass, motor, monkeypatch):
     assert hass.states.get(COVER).state == "closed"
     assert motor.calls[:2] == [("goto", 0), ("stop",)]
     assert set(motor.calls[2:]) == {("read",)}
+
+
+OTHER_ADDRESS = "CD:FA:56:B7:C3:F4"
+OTHER_COVER = "cover.roller_c3f4"
+
+
+async def _setup_two(hass):
+    for address, title in ((ADDRESS, "Roller 3DA8"), (OTHER_ADDRESS, "Roller C3F4")):
+        entry = MockConfigEntry(
+            domain=DOMAIN, unique_id=address.lower(), title=title, data={CONF_ADDRESS: address}
+        )
+        entry.add_to_hass(hass)
+        assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+
+class Radio:
+    """Stands in for the exchange functions and notes which motors are in an exchange."""
+
+    def __init__(self):
+        self.active = set()
+        self.most_at_once = 0
+        self.order = []
+        self.gates = {}
+        self.position = {}
+
+    async def _exchange(self, address, what, record):
+        self.active.add(address)
+        self.most_at_once = max(self.most_at_once, len(self.active))
+        self.order.append((address, what))
+        try:
+            gate = self.gates.get((address, what))
+            if gate is not None:
+                await gate.wait()
+            # A real exchange spans several turns of the event loop.
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            return record
+        finally:
+            self.active.discard(address)
+
+    async def read(self, hass, address):
+        return await self._exchange(address, "read", _record(self.position.get(address, 100.0)))
+
+    async def goto(self, hass, address, percent):
+        before = self.position.get(address, 100.0)
+        record = await self._exchange(address, "goto", _record(before, command_sent=True))
+        self.position[address] = float(percent)
+        return record
+
+    async def stop(self, hass, address):
+        return await self._exchange(
+            address, "stop", _record(self.position.get(address, 100.0), command_sent=True)
+        )
+
+
+@pytest.fixture
+def radio(monkeypatch):
+    fake = Radio()
+    monkeypatch.setattr(integration, "async_read", fake.read)
+    monkeypatch.setattr(integration, "async_goto", fake.goto)
+    monkeypatch.setattr(integration, "async_stop", fake.stop)
+    monkeypatch.setattr(integration, "CHECK_MARGIN", 0.0)
+    monkeypatch.setattr(integration, "SPEED_DOWN", 100000.0)
+    monkeypatch.setattr(integration, "SPEED_UP", 100000.0)
+    monkeypatch.setattr(integration, "RECHECK_MIN", 0.0)
+    monkeypatch.setattr(integration, "GUARD_SECONDS", 0.0)
+    return fake
+
+
+async def test_motors_are_contacted_one_at_a_time(hass, radio):
+    await _setup_two(hass)
+    assert radio.most_at_once == 1
+
+    radio.order.clear()
+    await hass.services.async_call(
+        "cover", "close_cover", {"entity_id": [COVER, OTHER_COVER]}, blocking=True
+    )
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert radio.most_at_once == 1
+    assert sorted(what for _, what in radio.order) == ["goto", "goto", "read", "read"]
+
+
+async def test_second_motor_waits_until_the_first_link_is_closed(hass, radio):
+    await _setup_two(hass)
+    radio.order.clear()
+    radio.gates[(ADDRESS, "goto")] = asyncio.Event()
+
+    first = hass.async_create_task(
+        hass.services.async_call("cover", "close_cover", {"entity_id": COVER}, blocking=True)
+    )
+    await asyncio.sleep(0.01)
+    second = hass.async_create_task(
+        hass.services.async_call("cover", "close_cover", {"entity_id": OTHER_COVER}, blocking=True)
+    )
+    await asyncio.sleep(0.01)
+
+    # The second motor is shown as moving but has not been contacted.
+    assert radio.order == [(ADDRESS, "goto")]
+    assert hass.states.get(OTHER_COVER).state == "closing"
+
+    radio.gates[(ADDRESS, "goto")].set()
+    await first
+    await second
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert radio.order[:2] == [(ADDRESS, "goto"), (OTHER_ADDRESS, "goto")]
+    assert radio.most_at_once == 1
+    waited = hass.states.get("sensor.roller_c3f4_last_exchange").attributes["waited_ms"]
+    assert waited >= 0
+
+
+async def test_stop_does_not_wait_for_another_motor(hass, radio):
+    await _setup_two(hass)
+    radio.order.clear()
+    radio.gates[(ADDRESS, "goto")] = asyncio.Event()
+
+    first = hass.async_create_task(
+        hass.services.async_call("cover", "close_cover", {"entity_id": COVER}, blocking=True)
+    )
+    await asyncio.sleep(0.01)
+    await hass.services.async_call("cover", "stop_cover", {"entity_id": OTHER_COVER}, blocking=True)
+
+    assert (OTHER_ADDRESS, "stop") in radio.order
+    assert not first.done()
+
+    radio.gates[(ADDRESS, "goto")].set()
+    await first
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+
+async def test_cancelled_wait_leaves_the_turn_free(hass, radio):
+    await _setup_two(hass)
+    radio.order.clear()
+    radio.gates[(ADDRESS, "goto")] = asyncio.Event()
+
+    first = hass.async_create_task(
+        hass.services.async_call("cover", "close_cover", {"entity_id": COVER}, blocking=True)
+    )
+    await asyncio.sleep(0.01)
+    second = hass.async_create_task(
+        hass.services.async_call("cover", "close_cover", {"entity_id": OTHER_COVER}, blocking=True)
+    )
+    await asyncio.sleep(0.01)
+    second.cancel()
+    await asyncio.sleep(0.01)
+
+    radio.gates[(ADDRESS, "goto")].set()
+    await first
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert (OTHER_ADDRESS, "goto") not in radio.order
+
+    # The cancelled command took nothing with it: the other motor still answers.
+    await hass.services.async_call(
+        "button", "press", {"entity_id": "button.roller_c3f4_read_position"}, blocking=True
+    )
+    assert radio.order[-1] == (OTHER_ADDRESS, "read")
+    assert radio.most_at_once == 1
